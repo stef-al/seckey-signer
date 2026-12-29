@@ -1,13 +1,14 @@
 # seckey-signer
 
-Builds signed URLs (SecKeys) for OpenText Archive Center and other servers that speak SAP's ArchiveLink protocol. There is a Java class for your application and a shell script for testing, which needs only OpenSSL.
+Builds signed URLs (SecKeys) for OpenText Archive Center and other servers that speak SAP's ArchiveLink protocol. Use `SecKeySigner` from Java or test a read request with Bash and OpenSSL.
 
-**Status:** the tests check the signatures with Bouncy Castle and OpenSSL, but the code has not yet run against a real Archive Center. Try the script against yours before you build on it.
+Tests verify the signatures with Bouncy Castle and OpenSSL. **Live Archive Center compatibility is unconfirmed.** Start with a test certificate and a document you have permission to read.
 
 ## What you need
 
-- The private key that belongs to the certificate on the server, as an unencrypted PEM file or a Java `PrivateKey`. Without that key you can't sign, so create a new pair and upload its certificate.
-- The ID under which the certificate is stored on the server. It becomes `authId` in the URL.
+- The RSA or DSA private key that matches the certificate registered on the server. Java accepts a `PrivateKey` or unencrypted PEM. The script takes PEM files. Keep the private key local.
+- The ID under which the certificate is registered. It becomes `authId` in the URL.
+- An HTTP or HTTPS endpoint with no credentials, query string or fragment. Use HTTPS in production.
 
 ## Test it from the command line
 
@@ -15,17 +16,21 @@ Builds signed URLs (SecKeys) for OpenText Archive Center and other servers that 
 url=$(./scripts/seckey-url.sh key.pem cert.pem MYAPP_PROD \
       https://archive.example.com:8090/archive A1 361A524A3ECB5459E0000800099245EC)
 
-curl -i "$url"                                # should return the document's details
-curl -i "${url/accessMode=r/accessMode=rd}"   # should fail with a 401
+curl -i -- "$url"   # should return the document's details
 ```
 
-The second request changes a signed value, so the signature no longer matches. If it succeeds too, the archive does not check SecKeys for reading, and the first result proves nothing.
-
-The script signs with SHA-256. If the server refuses that, add `sha1` as the last argument.
+The script produces one `info` URL valid for ten minutes. It uses SHA-256 by default. Only use the optional final argument `sha1` for a legacy server that requires it. A successful read alone doesn't establish that the server enforces signed URLs. Check the repository's read protection setting.
 
 ## Use it from Java
 
 ```java
+import java.nio.file.Paths;
+import java.time.Duration;
+import java.util.LinkedHashMap;
+import java.util.Map;
+import seckey.SecKeySigner;
+
+// Inside a method that handles IOException and GeneralSecurityException
 SecKeySigner signer = SecKeySigner.fromPem(
         Paths.get("key.pem"), Paths.get("cert.pem"), "MYAPP_PROD", "SHA256");
 
@@ -36,7 +41,18 @@ p.put("compId", "data");
 String url = signer.url("https://archive.example.com:8090/archive", "get", p, Duration.ofMinutes(10));
 ```
 
-It runs on Java 8 and later and depends only on Bouncy Castle. If the key is in a keystore, pass the `PrivateKey` and `X509Certificate` to the constructor instead.
+Java 8 and later are supported. For a keystore, pass the `PrivateKey` and `X509Certificate` to the constructor. The PEM loader reads the first matching block of each kind. Put the signing certificate first if the file contains a chain. A signer can be shared across threads.
+
+### Input rules
+
+- Supply raw values. The signer escapes UTF-8 bytes once, so a literal `%20` becomes `%2520`. Use a `LinkedHashMap` for predictable order.
+- Supply nonblank `contRep` and `docId` for every command. Both search commands need `pattern`. `search` and `append` also need `compId`.
+- Use the parameter names below with the exact spelling shown. Names may contain ASCII letters, digits, `.`, `_`, `~` and `-`. Duplicate names ignoring case and null values are rejected.
+- The signer supplies `accessMode`, `authId`, `expiration` and `secKey`. Leave them out of the map. You can override `pVersion`, which defaults to `0045` and always appears first.
+- Pass a `Duration` of at least one second or an explicit `Instant`. The wire format uses whole UTC seconds. The `Instant` overload also accepts historical timestamps for reproducing examples.
+- Choose `SHA256` for new installations. Java also recognizes SHA-224, SHA-384, SHA-512 and legacy SHA-1, subject to key and provider support. Digest names can include a hyphen.
+
+If you build the query yourself, `secKey(message)` takes the already percent-encoded ASCII message and returns the signature as Base64. Percent-encode that result before putting it into a URL.
 
 ## How a SecKey is built
 
@@ -45,31 +61,35 @@ It runs on Java 8 and later and depends only on Bouncy Castle. If the key is in 
 3. Sign that text as a detached PKCS#7 signature in DER form, and leave the certificate out.
 4. Base64-encode the signature, percent-encode the result and append it as `secKey`.
 
-Every signature covers `accessMode`, `authId` and `expiration` (UTC, `yyyyMMddHHmmss`), plus these parameters:
+Every signature covers `accessMode`, `authId` and `expiration` (UTC, `yyyyMMddHHmmss`). The following fields are also signed when present.
 
-| Command | accessMode | Signed parameters, in the order of SAP's tables |
+| Command | accessMode | Additional signed URL parameters |
 |---|---|---|
 | `info`, `get`, `docGet`, `search`, `attrSearch` | `r` | `contRep`, `docId` |
-| `create` | `c` | `contRep`, `compId`, `docId`, `docProt` |
-| `mCreate` | `c` | `contRep`, `docId`, `docProt` |
-| `update` | `u` | `contRep`, `compId`, `docId` |
-| `append` | `u` | `contRep`, `docId`, `compId` |
+| `create` | `c` | `contRep`, `compId`, `docId`, `docProt`, `scanPerformed` |
+| `mCreate` | `c` | `contRep`, `docId`, `docProt`, `scanPerformed` |
+| `update` | `u` | `contRep`, `compId`, `docId`, `scanPerformed` |
+| `append` | `u` | `contRep`, `docId`, `compId`, `scanPerformed` |
 | `delete` | `d` | `contRep`, `docId`, `compId` |
 
-Leave out what you don't send, such as `docProt`, or `compId` when it goes in the body of a POST. `pVersion` is never signed.
+For multipart `create` and `update`, leave `compId` in the body. For `mCreate`, put the first document's `docId` in the URL and the component IDs in the body. Send `scanPerformed` only with a server and protocol version supporting it (SAP interface `0047`). The signer never adds this flag on its own.
 
-SAP describes the protocol in [SAP Content Server HTTP Interface](https://help.sap.com/doc/b743f868cdf249cfb829a5a121cc9436/7.0/en-US/SAPHTTPInterfaceOct.pdf). Other languages need only a PKCS#7 (CMS) library. In .NET, `SignedCms` with `detached: true` and `X509IncludeOption.None` gives the same result.
+Omitting `docProt` uses the server default. An explicit empty `docProt=` requests **no access restrictions**. The signer preserves that distinction.
+
+See [SAP Content Server HTTP Interface](https://help.sap.com/doc/b743f868cdf249cfb829a5a121cc9436/7.0/en-US/SAPHTTPInterfaceOct.pdf) for message construction (pages 8 and 11) and the write command tables (pages 22, 25, 27 and 28).
 
 ## If the server answers 401
 
-- **Certificate:** the one on the server must belong to your private key, be enabled, and have rights for the operation.
-- **ID:** `authId` must match the ID on the server exactly. Letters, digits, `_` and `-` avoid encoding problems.
-- **Clock:** `expiration` is in UTC, and the server refuses the URL once that time has passed.
-- **Digest:** try `sha1` in the script or `"SHA1"` in Java.
+- Check that the registered certificate matches the signing key, is enabled and has rights for the operation.
+- Match `authId` to the registered ID exactly.
+- Check both clocks and the UTC expiry.
+- Confirm the digest supported by the server and check that the client sends the URL without reordering or re-encoding it.
 
 ## Security
 
-A signed URL works for anyone who has it until it expires. Keep the lifetime short, and keep full URLs out of logs. The private key belongs on your server, never in a browser or a mobile app.
+Treat a signed URL as a bearer credential until it expires. Use a short lifetime, keep URLs out of logs and store the private key on the server.
+
+Authorize the operation and choose the endpoint and allowed parameters in trusted application code. The signature covers only the fields listed above. The command name, `pVersion`, request body and extra parameters are outside the signature. For example, a read signature does not restrict access to a single `compId`.
 
 ## Build
 
