@@ -3,7 +3,6 @@ package seckey;
 
 import java.io.IOException;
 import java.io.StringReader;
-import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -11,15 +10,14 @@ import java.security.GeneralSecurityException;
 import java.security.InvalidKeyException;
 import java.security.PrivateKey;
 import java.security.Signature;
+import java.security.SignatureException;
 import java.security.cert.X509Certificate;
 import java.time.Duration;
 import java.time.Instant;
-import java.time.ZoneOffset;
-import java.time.format.DateTimeFormatter;
 import java.util.Base64;
-import java.util.HashMap;
-import java.util.LinkedHashMap;
+import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -61,21 +59,6 @@ import org.bouncycastle.operator.jcajce.JcaDigestCalculatorProviderBuilder;
  */
 public final class SecKeySigner {
 
-    /** Interface version sent unless the parameters contain a pVersion. It is not part of the signature. */
-    private static final String DEFAULT_P_VERSION = "0045";
-
-    private static final DateTimeFormatter UTC_STAMP =
-            DateTimeFormatter.ofPattern("yyyyMMddHHmmss").withZone(ZoneOffset.UTC);
-
-    /** Commands that carry a SecKey, and the access mode that each one needs. */
-    private static final Map<String, String> ACCESS_MODE = new HashMap<>();
-    static {
-        for (String c : new String[] {"info", "get", "docGet", "search", "attrSearch"}) ACCESS_MODE.put(c, "r");
-        for (String c : new String[] {"create", "mCreate"}) ACCESS_MODE.put(c, "c");
-        for (String c : new String[] {"append", "update"}) ACCESS_MODE.put(c, "u");
-        ACCESS_MODE.put("delete", "d");
-    }
-
     private final PrivateKey key;
     private final X509Certificate cert;
     private final String authId;
@@ -83,17 +66,22 @@ public final class SecKeySigner {
 
     /**
      * @param key    private key that belongs to the certificate stored on the server (RSA or DSA)
-     * @param cert   that certificate; only its issuer and serial number go into the SecKey
+     * @param cert   that certificate. Only its issuer and serial number go into the SecKey
      * @param authId ID under which the certificate is stored on the server
-     * @param digest "SHA256", or "SHA1" if the server does not accept SHA-256
+     * @param digest SHA256 (recommended), SHA224, SHA384, SHA512 or legacy SHA1, optionally hyphenated
+     * @throws IllegalArgumentException if authId is blank or the digest is unsupported
      * @throws InvalidKeyException if the key and the certificate are not a pair
      */
     public SecKeySigner(PrivateKey key, X509Certificate cert, String authId, String digest)
             throws GeneralSecurityException {
-        this.key = key;
-        this.cert = cert;
+        this.key = Objects.requireNonNull(key, "key");
+        this.cert = Objects.requireNonNull(cert, "cert");
+        if (authId == null || authId.trim().isEmpty()) throw new IllegalArgumentException("Missing or blank authId");
         this.authId = authId;
-        this.algorithm = digest + "with" + key.getAlgorithm();
+        if (digest == null || !digest.matches("(?i)SHA-?(1|224|256|384|512)")) {
+            throw new IllegalArgumentException("Expected SHA256, SHA224, SHA384, SHA512 or legacy SHA1");
+        }
+        this.algorithm = digest.toUpperCase(Locale.ROOT).replace("-", "") + "with" + key.getAlgorithm();
 
         // Fail here rather than with a 401 later if the key and the certificate are not a pair.
         byte[] probe = {1, 2, 3};
@@ -103,8 +91,12 @@ public final class SecKeySigner {
         byte[] signature = s.sign();
         s.initVerify(cert.getPublicKey());
         s.update(probe);
-        if (!s.verify(signature)) {
-            throw new InvalidKeyException("The private key does not belong to this certificate");
+        String mismatch = "The private key does not belong to this certificate";
+        try {
+            if (!s.verify(signature)) throw new InvalidKeyException(mismatch);
+        } catch (SignatureException e) {
+            // Some providers throw on a different RSA key size instead of returning false.
+            throw new InvalidKeyException(mismatch, e);
         }
     }
 
@@ -139,62 +131,32 @@ public final class SecKeySigner {
         }
     }
 
-    /** Same as {@link #url(String, String, Map, Instant)}, with the expiry given as a time from now. */
+    /** Same as {@link #url(String, String, Map, Instant)}, with a lifetime of at least one second from now. */
     public String url(String baseUrl, String command, Map<String, String> params, Duration validFor) {
+        if (validFor.getSeconds() < 1) throw new IllegalArgumentException("Lifetime must be at least one second");
         return url(baseUrl, command, params, Instant.now().plus(validFor));
     }
 
     /**
      * Returns the complete signed URL.
      *
-     * @param baseUrl everything before the "?"
+     * @param baseUrl absolute HTTP(S) URL without credentials, query or fragment
      * @param command ArchiveLink command, for example "get" or "create"
-     * @param params  contRep, docId and any other parameters of the command, not URL-encoded. They are sent and
-     *                signed in the order of this map, so pass a LinkedHashMap. The README lists SAP's order.
+     * @param params  contRep, docId and other raw command parameters in URL order. Use a LinkedHashMap
+     *                for predictable ordering. pVersion comes first and defaults to 0045.
      * @param expires time after which the server refuses the URL
+     * @throws IllegalArgumentException for invalid input, including caller-supplied accessMode, authId,
+     *                                  expiration or secKey
      */
     public String url(String baseUrl, String command, Map<String, String> params, Instant expires) {
-        String accessMode = ACCESS_MODE.get(command);
-        if (accessMode == null) {
-            throw new IllegalArgumentException("Not a command with a SecKey: " + command);
-        }
-        Map<String, String> all = new LinkedHashMap<>();
-        all.put("pVersion", DEFAULT_P_VERSION);
-        all.putAll(params);
-        all.put("accessMode", accessMode);
-        all.put("authId", authId);
-        all.put("expiration", UTC_STAMP.format(expires));
-
-        StringBuilder url = new StringBuilder(baseUrl).append('?').append(command);
-        StringBuilder message = new StringBuilder();
-        for (Map.Entry<String, String> p : all.entrySet()) {
-            String value = encode(p.getValue());
-            url.append('&').append(p.getKey()).append('=').append(value);
-            if (isSigned(p.getKey(), accessMode)) {
-                message.append(value);   // the value exactly as it stands in the URL, with no separator
-            }
-        }
-        return url.append("&secKey=").append(encode(secKey(message.toString()))).toString();
+        return ArchiveLinkCommand.named(command).url(baseUrl, params, authId, expires, this::secKey);
     }
 
-    private static boolean isSigned(String name, String accessMode) {
-        switch (name) {
-            case "contRep":
-            case "docId":
-            case "docProt":
-            case "accessMode":
-            case "authId":
-            case "expiration":
-                return true;
-            case "compId":
-                return !accessMode.equals("r");   // signed when writing or deleting, not when reading
-            default:
-                return false;                     // pVersion, fromOffset, resultAs and so on
-        }
-    }
-
-    /** The SecKey for a message, before URL encoding: detached PKCS#7 signature, DER, Base64. */
+    /** Signs the concatenated, already percent-encoded ASCII values and returns detached PKCS#7 as Base64. */
     public String secKey(String message) {
+        if (!StandardCharsets.US_ASCII.newEncoder().canEncode(message)) {
+            throw new IllegalArgumentException("Percent-encode non-ASCII values before calling secKey");
+        }
         try {
             // PKCS#7 names the plain RSA algorithm here, as OpenSSL and .NET do. Bouncy Castle would write sha256WithRSA.
             CMSSignatureEncryptionAlgorithmFinder pkcs7Name = alg -> key.getAlgorithm().equals("RSA")
@@ -217,16 +179,6 @@ public final class SecKeySigner {
             return Base64.getEncoder().encodeToString(der);
         } catch (OperatorCreationException | GeneralSecurityException | CMSException | IOException e) {
             throw new IllegalStateException("Could not create the SecKey", e);
-        }
-    }
-
-    /** Percent-encoding as SAP uses it: a space is %20, "=" is %3D and a comma stays as it is. */
-    private static String encode(String s) {
-        try {
-            return URLEncoder.encode(s, "UTF-8")
-                    .replace("+", "%20").replace("*", "%2A").replace("%7E", "~").replace("%2C", ",");
-        } catch (IOException e) {
-            throw new IllegalStateException(e);
         }
     }
 }
