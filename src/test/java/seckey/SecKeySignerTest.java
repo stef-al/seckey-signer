@@ -2,6 +2,7 @@
 package seckey;
 
 import static java.nio.charset.StandardCharsets.US_ASCII;
+import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
@@ -27,6 +28,7 @@ import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Base64;
 import java.util.Collection;
@@ -35,6 +37,9 @@ import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 
 import org.bouncycastle.asn1.ASN1ObjectIdentifier;
@@ -52,6 +57,7 @@ import org.bouncycastle.jce.provider.BouncyCastleProvider;
 import org.bouncycastle.openssl.jcajce.JcaPEMWriter;
 import org.bouncycastle.openssl.jcajce.JcaPKCS8Generator;
 import org.bouncycastle.openssl.jcajce.JcePEMEncryptorBuilder;
+import org.bouncycastle.operator.DefaultDigestAlgorithmIdentifierFinder;
 import org.bouncycastle.operator.jcajce.JcaContentSignerBuilder;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
@@ -246,6 +252,14 @@ class SecKeySignerTest {
     }
 
     @Test
+    void allowsExtensionsButRejectsAmbiguousNames() {
+        Map<String, String> p = params("contRep", "A1", "docId", DOC, "X-Custom", "a", "x-custom", "b");
+        assertThrows(IllegalArgumentException.class, () -> signer.url(BASE, "info", p, TEN_MINUTES));
+        p.remove("x-custom");
+        assertTrue(signer.url(BASE, "info", p, TEN_MINUTES).contains("&X-Custom=a&"));
+    }
+
+    @Test
     void rejectsUnrepresentableExpirationsAndTooShortLifetimes() {
         Map<String, String> p = params("contRep", "A1", "docId", DOC);
         for (Duration lifetime : Arrays.asList(Duration.ofSeconds(-1), Duration.ZERO, Duration.ofMillis(999))) {
@@ -257,6 +271,25 @@ class SecKeySignerTest {
     }
 
     // What the SecKey looks like
+
+    @Test
+    void concurrentCallsKeepTheirOwnMessagesAndSignatures() throws Exception {
+        ExecutorService pool = Executors.newFixedThreadPool(4);
+        try {
+            List<Future<String>> urls = new ArrayList<>();
+            for (int i = 0; i < 12; i++) {
+                String doc = "document-" + i;
+                urls.add(pool.submit(() -> signer.url(BASE, "get", params("contRep", "A1", "docId", doc), TEN_MINUTES)));
+            }
+            for (int i = 0; i < urls.size(); i++) {
+                String url = urls.get(i).get(30, TimeUnit.SECONDS);
+                assertEquals("document-" + i, parameters(url).get("docId"));
+                assertTrue(accepts(url, rsaCert));
+            }
+        } finally {
+            pool.shutdownNow();
+        }
+    }
 
     @Test
     void secKeyIsADetachedSignatureWithoutTheCertificate() throws Exception {
@@ -292,7 +325,9 @@ class SecKeySignerTest {
     @ValueSource(strings = {"SHA1", "SHA224", "SHA256", "sha-256", "SHA384", "SHA512"})
     void rsaKeysWorkWithEveryDigest(String digest) throws Exception {
         SecKeySigner s = new SecKeySigner(rsa.getPrivate(), rsaCert, "MYAPP_PROD", digest);
-        assertTrue(accepts(s.url(BASE, "info", params("contRep", "A1", "docId", DOC), TEN_MINUTES), rsaCert));
+        String url = s.url(BASE, "info", params("contRep", "A1", "docId", DOC), TEN_MINUTES);
+        assertDigest(url, digest);
+        assertTrue(accepts(url, rsaCert));
     }
 
     @ParameterizedTest
@@ -330,6 +365,30 @@ class SecKeySignerTest {
             SecKeySigner s = SecKeySigner.fromPem(write(dir, "key.pem", key), cert, "MYAPP_PROD", "SHA256");
             assertTrue(accepts(s.url(BASE, "info", params("contRep", "A1", "docId", DOC), TEN_MINUTES), rsaCert));
         }
+    }
+
+    @Test
+    void readsCombinedPemWithUtf8MarkerAndWindowsLineEndings(@TempDir Path dir) throws Exception {
+        String text = "\uFEFF" + pem(rsa.getPrivate()) + pem(rsaCert).replace("CERTIFICATE", "X509 CERTIFICATE");
+        Path bundle = Files.write(dir.resolve("bundle.pem"), text.replace("\r\n", "\n").replace("\n", "\r\n").getBytes(UTF_8));
+        SecKeySigner loaded = SecKeySigner.fromPem(bundle, bundle, "app", "SHA-256");
+        assertTrue(accepts(loaded.url(BASE, "info", params("contRep", "A1", "docId", DOC), TEN_MINUTES), rsaCert));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"MAA=\n", "?\n-----END PRIVATE KEY-----\n"})
+    void reportsTruncatedOrMalformedKeysAsReadErrors(String contents, @TempDir Path dir) throws Exception {
+        Path key = write(dir, "bad.pem", "-----BEGIN PRIVATE KEY-----\n" + contents);
+        Path cert = write(dir, "cert.pem", pem(rsaCert));
+        assertThrows(IOException.class, () -> SecKeySigner.fromPem(key, cert, "app", "SHA256"));
+    }
+
+    @Test
+    void reportsAnUnsupportedKeyType() throws Exception {
+        KeyPair other = keyPair("EC", 256);
+        InvalidKeyException e = assertThrows(InvalidKeyException.class,
+                () -> new SecKeySigner(other.getPrivate(), rsaCert, "app", "SHA256"));
+        assertEquals("Expected an RSA or DSA private key", e.getMessage());
     }
 
     @Test
@@ -389,6 +448,7 @@ class SecKeySignerTest {
         assertEquals("", r.errors);
         String url = r.output.trim();
         assertTrue(url.startsWith(BASE + "?info&pVersion=0045&contRep=A1&docId=" + DOC + "&accessMode=r&authId="), url);
+        assertDigest(url, digest);
         assertTrue(accepts(url, rsaCert), url);
         assertFalse(accepts(url.replace("contRep=A1", "contRep=A2"), rsaCert));
     }
@@ -403,6 +463,7 @@ class SecKeySignerTest {
         assertEquals(0, r.exitCode, r.errors);
         assertEquals("", r.errors);
         String url = r.output.trim();
+        assertDigest(url, "SHA256");
         Instant expiry = utc(parameters(url).get("expiration"));
         SecKeySigner java = new SecKeySigner(rsa.getPrivate(), rsaCert, auth, "SHA256");
         String expected = java.url(BASE, "info", params("contRep", "A1", "docId", doc), expiry);
@@ -424,10 +485,9 @@ class SecKeySignerTest {
                 new String[] {"app", BASE + "#fragment", "A1", DOC},
                 new String[] {"app", "https://user@host/archive", "A1", DOC},
                 new String[] {"app", "http://host:65536/archive", "A1", DOC})) {
-            String[] command = {"bash", "scripts/seckey-url.sh", "missing.key", "missing.pem"};
-            String[] full = Arrays.copyOf(command, command.length + args.length);
-            System.arraycopy(args, 0, full, command.length, args.length);
-            Result r = run(full);
+            List<String> command = new ArrayList<>(Arrays.asList("bash", "scripts/seckey-url.sh", "missing.key", "missing.pem"));
+            command.addAll(Arrays.asList(args));
+            Result r = run(command.toArray(new String[0]));
             assertEquals(2, r.exitCode, Arrays.toString(args));
             assertEquals("", r.output);
             assertFalse(r.errors.trim().isEmpty());
@@ -444,6 +504,12 @@ class SecKeySignerTest {
     }
 
     // Helpers
+
+    private static void assertDigest(String url, String digest) throws Exception {
+        CMSSignedData data = new CMSSignedData(Base64.getDecoder().decode(secKeyOf(url)));
+        SignerInformation info = data.getSignerInfos().getSigners().iterator().next();
+        assertEquals(new DefaultDigestAlgorithmIdentifierFinder().find(digest).getAlgorithm().getId(), info.getDigestAlgOID());
+    }
 
     /** Checks a URL as an ArchiveLink server does: the raw values of the signed parameters, joined in URL order. */
     private static boolean accepts(String url, X509Certificate cert) throws Exception {
