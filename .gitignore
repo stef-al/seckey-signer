@@ -1,0 +1,17 @@
+# Build output
+target/
+
+# Private keys and certificates stay out of the repository
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
+
+# IDE files
+.idea/
+*.iml
+.vscode/
+.classpath
+.project
+.settings/
